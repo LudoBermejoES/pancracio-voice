@@ -15,7 +15,10 @@ its four files are published as assets of a GitHub Release and downloaded by the
   line-delimited JSON messages, error codes, level maths and turn limits; `model` has the embedded
   manifest, resumable download (Range, SHA-256 before rename), status and delete. Test with
   `cd voice && cargo test && cargo clippy --all-targets -- -D warnings` (no network needed).
-- `sidecar/` (the `pancracio-voice` binary): added later.
+- `sidecar/` (the `pancracio-voice` binary): the turn state machine over `AudioSource` and
+  `Recognizer` traits, stdin/stdout plumbing and scripted fakes. Real audio (cpal) and the real
+  engine (sherpa-onnx) are not wired in yet. Test with `cd sidecar && cargo test && cargo clippy
+  --all-targets -- -D warnings`.
 
 There is deliberately no root `[workspace]`: Pancracio's workspace lists these crates by path.
 

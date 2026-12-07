@@ -1,0 +1,14 @@
+[package]
+name = "pancracio-voice"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Pancracio voice sidecar: push-to-talk turn state machine over line-delimited JSON"
+publish = false
+
+# No [workspace] here on purpose: Pancracio's workspace lists this crate as a member.
+[dependencies]
+pancracio-voice-core = { path = "../voice" }
+
+[lints.rust]
+unsafe_code = "forbid"
