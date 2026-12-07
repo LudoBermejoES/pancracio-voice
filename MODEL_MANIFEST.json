@@ -1,0 +1,14 @@
+{
+  "model": "parakeet-tdt-0.6b-v3-int8",
+  "release_tag": "parakeet-tdt-0.6b-v3-int8-r1",
+  "base_url": "https://github.com/LudoBermejoES/pancracio-voice/releases/download/parakeet-tdt-0.6b-v3-int8-r1",
+  "source": "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/tree/ed5d745623472f97cfc2e6c2916ee248798fc5a8",
+  "license": "CC-BY-4.0",
+  "attribution": "Parakeet TDT 0.6B v3 by NVIDIA (CC-BY-4.0); int8 ONNX export for sherpa-onnx by csukuangfj (k2-fsa)",
+  "files": [
+    { "name": "encoder.int8.onnx", "bytes": 652282294, "sha256": "1afbe69c1ffdabee94755f42e4daf1d93549131a3da11356bda84fcef0f2c479" },
+    { "name": "decoder.int8.onnx", "bytes": 11845274, "sha256": "0222a86147299d4dee90edf95b6d13827edb42ad8b7c9cf0b2582f030937c0b5" },
+    { "name": "joiner.int8.onnx", "bytes": 6355277, "sha256": "cbd02f3696e9944970111fb439d9c3fd365a80374565f13f2b9c7007d253fc98" },
+    { "name": "tokens.txt", "bytes": 93939, "sha256": "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d" }
+  ]
+}
