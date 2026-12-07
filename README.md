@@ -33,4 +33,3 @@ scripts/publish-model.sh        # fetch from Hugging Face, verify, create the re
 - Model weights: **CC-BY-4.0**, © NVIDIA (Parakeet TDT 0.6B v3). The ONNX export is by
   csukuangfj (k2-fsa / sherpa-onnx). Pancracio shows this attribution in Settings → Claude → Voice.
 - sherpa-onnx: Apache-2.0.
-- Code in this repo: same license as Pancracio.
