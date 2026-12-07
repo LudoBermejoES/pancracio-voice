@@ -27,9 +27,19 @@ fn main() {
     } else {
         Box::new(FailingSource(ErrorCode::NoModel))
     };
+    // shortcut: without the model the loader parks forever, so the session stays `Loading` and
+    // the source answers `no_model` on every listen (a failed load would turn into `model_load`).
+    // Upgrade when the session can tell the two apart.
+    let loader = if present {
+        loader(model_dir)
+    } else {
+        Box::new(|| loop {
+            std::thread::park();
+        })
+    };
     let deps = Deps {
         source,
-        loader: loader(model_dir),
+        loader,
         clock: Arc::new(SystemClock::new()),
         log: Arc::new(|l| eprintln!("{l}")),
     };

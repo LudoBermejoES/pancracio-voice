@@ -87,14 +87,20 @@ fn without_the_model_listen_answers_no_model() {
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
     writeln!(stdin, r#"{{"type":"listen","turn":1}}"#).unwrap();
-    let mut line = String::new();
-    BufReader::new(child.stdout.take().unwrap())
-        .read_line(&mut line)
-        .unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    // Twice: the first listen must not poison the second (a failed load would give model_load).
+    for turn in 1..=2 {
+        if turn == 2 {
+            writeln!(stdin, r#"{{"type":"listen","turn":2}}"#).unwrap();
+        }
+        let mut line = String::new();
+        out.read_line(&mut line).unwrap();
+        assert!(
+            line.contains(r#""code":"no_model""#) && line.contains(&format!(r#""turn":{turn}"#)),
+            "{line}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
     drop(stdin);
     child.wait().unwrap();
-    assert!(
-        line.contains(r#""code":"no_model""#) && line.contains(r#""turn":1"#),
-        "{line}"
-    );
 }
