@@ -16,9 +16,25 @@ its four files are published as assets of a GitHub Release and downloaded by the
   manifest, resumable download (Range, SHA-256 before rename), status and delete. Test with
   `cd voice && cargo test && cargo clippy --all-targets -- -D warnings` (no network needed).
 - `sidecar/` (the `pancracio-voice` binary): the turn state machine over `AudioSource` and
-  `Recognizer` traits, stdin/stdout plumbing and scripted fakes. Real audio (cpal) and the real
-  engine (sherpa-onnx) are not wired in yet. Test with `cd sidecar && cargo test && cargo clippy
-  --all-targets -- -D warnings`.
+  `Recognizer` traits, stdin/stdout plumbing and scripted fakes, plus the real parts: `audio`
+  (cpal default input, any sample format to f32), `engine` (sherpa-onnx offline transducer) and,
+  on macOS, `permission` (AVCaptureDevice authorization on every `listen`; the only `unsafe`).
+  `--model-dir` is the folder holding the four model files directly; it is checked once at start
+  and without them every `listen` answers `no_model`. Test with `cd sidecar && cargo test &&
+  cargo clippy --all-targets -- -D warnings`; the real-model test is `#[ignore]`d:
+  `PANCRACIO_VOICE_MODEL_DIR=<dir with the four files> cargo test -- --ignored` (wavs from
+  `PANCRACIO_VOICE_WAV_DIR`, else synthesized with `say` and ffmpeg).
+
+### Building the sidecar (sherpa-onnx download)
+
+`sherpa-onnx-sys` 2.0.3 has a `build.rs` that **downloads** the prebuilt static sherpa-onnx and
+onnxruntime archive (a `.tar.bz2` from `github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/`)
+on the first build and unpacks it to `<target dir>/sherpa-onnx-prebuilt/`. That cache lives in the
+target directory, so a fresh target (or a new worktree) downloads again. To build offline:
+
+- `SHERPA_ONNX_ARCHIVE_DIR=<dir>`: a folder holding the archive file by its release name; it is
+  copied instead of downloaded.
+- `SHERPA_ONNX_LIB_DIR=<dir>`: link an already unpacked library folder; nothing is downloaded.
 
 There is deliberately no root `[workspace]`: Pancracio's workspace lists these crates by path.
 
