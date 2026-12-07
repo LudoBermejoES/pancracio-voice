@@ -103,7 +103,12 @@ pub fn level(samples: &[f32]) -> f32 {
     }
     let mean_sq = samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32;
     let db = 10.0 * mean_sq.log10(); // 20 * log10(rms); -inf for silence
-    ((db - FLOOR_DBFS) / (CEIL_DBFS - FLOOR_DBFS)).clamp(0.0, 1.0)
+    let v = (db - FLOOR_DBFS) / (CEIL_DBFS - FLOOR_DBFS);
+    if v.is_nan() {
+        0.0 // a NaN sample must not leak through clamp
+    } else {
+        v.clamp(0.0, 1.0)
+    }
 }
 
 /// Average interleaved frames into mono. A trailing incomplete frame is dropped.
@@ -244,6 +249,8 @@ mod tests {
     fn level_maps_dbfs() {
         assert_eq!(level(&[]), 0.0);
         assert_eq!(level(&[0.0; 2400]), 0.0);
+        assert_eq!(level(&[f32::NAN]), 0.0);
+        assert_eq!(level(&[0.1, f32::NAN]), 0.0);
         assert!((level(&sine(-10.0, 4800)) - 1.0).abs() < 0.01);
         assert!((level(&sine(-35.0, 4800)) - 0.5).abs() < 0.01);
         assert_eq!(level(&sine(-70.0, 4800)), 0.0);

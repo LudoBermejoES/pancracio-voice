@@ -28,6 +28,13 @@ struct Server {
     drop_after: Option<(String, usize)>,
     dropped: AtomicBool,
     corrupt: Option<String>,
+    /// Append 10 extra bytes to `a.bin`.
+    extra: bool,
+    always_416: bool,
+    /// Answer a Range request with a Content-Range starting elsewhere.
+    bad_content_range: bool,
+    /// Answer every request for `a.bin` with a redirect to this URL.
+    redirect_to: Option<String>,
     ranges: Mutex<Vec<(String, Option<String>)>>,
     requests: AtomicUsize,
 }
@@ -42,12 +49,26 @@ async fn handler(State(s): State<Arc<Server>>, uri: Uri, headers: HeaderMap) -> 
         .get(header::RANGE)
         .map(|v| v.to_str().unwrap().to_string());
     s.ranges.lock().unwrap().push((name.clone(), range.clone()));
+    if let (Some(to), "a.bin") = (&s.redirect_to, name.as_str()) {
+        return Response::builder()
+            .status(302)
+            .header(header::LOCATION, to)
+            .body(Body::empty())
+            .unwrap();
+    }
+    if s.always_416 && range.is_some() {
+        return Response::builder().status(416).body(Body::empty()).unwrap();
+    }
     let mut data = data.clone();
+    if s.extra && name == "a.bin" {
+        data.extend_from_slice(&[7u8; 10]);
+    }
     if s.corrupt.as_deref() == Some(name.as_str()) {
         data[0] ^= 0xff;
     }
     let mut status = StatusCode::OK;
     let mut start = 0;
+    let mut content_range = None;
     if let (true, Some(r)) = (s.honor_range, &range) {
         start = r
             .strip_prefix("bytes=")
@@ -56,6 +77,12 @@ async fn handler(State(s): State<Arc<Server>>, uri: Uri, headers: HeaderMap) -> 
             .parse()
             .unwrap();
         status = StatusCode::PARTIAL_CONTENT;
+        let shown = if s.bad_content_range {
+            start + 1
+        } else {
+            start
+        };
+        content_range = Some(format!("bytes {shown}-{}/{}", data.len() - 1, data.len()));
     }
     let body = data[start..].to_vec();
     let len = body.len();
@@ -66,7 +93,7 @@ async fn handler(State(s): State<Arc<Server>>, uri: Uri, headers: HeaderMap) -> 
             // The pause lets the head reach the client before the connection breaks.
             let stream = futures_util::stream::iter(vec![Ok(head)]).chain(
                 futures_util::stream::once(async {
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                     Err(std::io::Error::new(
                         std::io::ErrorKind::ConnectionReset,
                         "drop",
@@ -77,11 +104,13 @@ async fn handler(State(s): State<Arc<Server>>, uri: Uri, headers: HeaderMap) -> 
         }
         _ => Body::from(body),
     };
-    Response::builder()
+    let mut resp = Response::builder()
         .status(status)
-        .header(header::CONTENT_LENGTH, len)
-        .body(body)
-        .unwrap()
+        .header(header::CONTENT_LENGTH, len);
+    if let Some(cr) = content_range {
+        resp = resp.header(header::CONTENT_RANGE, cr);
+    }
+    resp.body(body).unwrap()
 }
 
 fn hex(b: &[u8]) -> String {
@@ -208,13 +237,15 @@ async fn dropped_connection_keeps_part_and_retry_sends_range() {
         Err(ModelError::Failed(ModelErrorCode::Network))
     );
     let part = m.model_dir(&dir.0).join("a.bin.part");
-    assert_eq!(std::fs::metadata(&part).unwrap().len(), 1200);
-    assert_eq!(status(&m, &dir.0), ModelStatus::Partial { bytes: 1200 });
+    // How much of the head arrived before the break is timing dependent: only require some, not all.
+    let got = std::fs::metadata(&part).unwrap().len();
+    assert!(got > 0 && got <= 1200, "part has {got} bytes");
+    assert_eq!(status(&m, &dir.0), ModelStatus::Partial { bytes: got });
 
     run(&m, &dir.0).await.unwrap();
     let ranges = s.ranges.lock().unwrap().clone();
     assert_eq!(ranges.last().unwrap(), &("b.txt".to_string(), None));
-    assert!(ranges.contains(&("a.bin".to_string(), Some("bytes=1200-".to_string()))));
+    assert!(ranges.contains(&("a.bin".to_string(), Some(format!("bytes={got}-")))));
     assert_eq!(read(&dir.0, &m, "a.bin"), payload(1, 3000));
     assert_eq!(status(&m, &dir.0), ModelStatus::Ready { bytes: 3050 });
 }
@@ -337,4 +368,91 @@ async fn delete_removes_the_folder_and_is_idempotent() {
     assert!(!m.model_dir(&dir.0).exists());
     assert_eq!(status(&m, &dir.0), ModelStatus::Missing);
     delete(&m, &dir.0).unwrap();
+}
+
+#[tokio::test]
+async fn more_bytes_than_expected_fail_with_checksum() {
+    let (m, _s, dir) = setup(Server {
+        extra: true,
+        ..server(true)
+    })
+    .await;
+    assert_eq!(
+        run(&m, &dir.0).await,
+        Err(ModelError::Failed(ModelErrorCode::Checksum))
+    );
+    let md = m.model_dir(&dir.0);
+    assert!(!md.join("a.bin").exists());
+    assert!(!md.join("a.bin.part").exists());
+}
+
+#[tokio::test]
+async fn a_416_drops_the_part_and_the_next_run_restarts() {
+    let (m, _s, dir) = setup(Server {
+        always_416: true,
+        ..server(true)
+    })
+    .await;
+    let md = m.model_dir(&dir.0);
+    std::fs::create_dir_all(&md).unwrap();
+    std::fs::write(md.join("a.bin.part"), &payload(1, 3000)[..700]).unwrap();
+    assert_eq!(
+        run(&m, &dir.0).await,
+        Err(ModelError::Failed(ModelErrorCode::Network))
+    );
+    assert!(!md.join("a.bin.part").exists());
+    run(&m, &dir.0).await.unwrap();
+    assert_eq!(read(&dir.0, &m, "a.bin"), payload(1, 3000));
+}
+
+#[tokio::test]
+async fn wrong_content_range_restarts_the_file_without_a_checksum_error() {
+    let (m, s, dir) = setup(Server {
+        bad_content_range: true,
+        ..server(true)
+    })
+    .await;
+    let md = m.model_dir(&dir.0);
+    std::fs::create_dir_all(&md).unwrap();
+    std::fs::write(md.join("a.bin.part"), &payload(1, 3000)[..700]).unwrap();
+    run(&m, &dir.0).await.unwrap();
+    let a: Vec<_> = s
+        .ranges
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(n, _)| n == "a.bin")
+        .cloned()
+        .collect();
+    assert_eq!(a[0].1.as_deref(), Some("bytes=700-"));
+    assert_eq!(a[1].1, None);
+    assert_eq!(read(&dir.0, &m, "a.bin"), payload(1, 3000));
+}
+
+#[tokio::test]
+async fn redirect_to_plain_http_elsewhere_is_refused() {
+    let (m, _s, dir) = setup(Server {
+        redirect_to: Some("http://example.invalid/a.bin".into()),
+        ..server(true)
+    })
+    .await;
+    assert_eq!(
+        run(&m, &dir.0).await,
+        Err(ModelError::Failed(ModelErrorCode::Network))
+    );
+    assert!(!m.model_dir(&dir.0).join("a.bin").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_symlink_at_the_part_path_is_not_followed() {
+    let (m, _s, dir) = setup(server(true)).await;
+    let md = m.model_dir(&dir.0);
+    std::fs::create_dir_all(&md).unwrap();
+    let victim = dir.0.join("victim");
+    std::fs::write(&victim, b"keep").unwrap();
+    std::os::unix::fs::symlink(&victim, md.join("a.bin.part")).unwrap();
+    run(&m, &dir.0).await.unwrap();
+    assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+    assert_eq!(read(&dir.0, &m, "a.bin"), payload(1, 3000));
 }

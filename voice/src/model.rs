@@ -34,8 +34,33 @@ pub struct ManifestFile {
 }
 
 impl Manifest {
+    /// Parse and validate: `base_url` must be https and every name a single plain path component.
     pub fn parse(json: &str) -> Result<Self, serde_json::Error> {
-        serde_json::from_str(json)
+        use serde::de::Error;
+        let m: Self = serde_json::from_str(json)?;
+        if !m.base_url.starts_with("https://") {
+            return Err(serde_json::Error::custom(
+                "base_url must start with https://",
+            ));
+        }
+        m.validate().map_err(serde_json::Error::custom)?;
+        Ok(m)
+    }
+
+    /// `model` and every file `name` must be exactly one normal path component (no empty, absolute,
+    /// `..`, separators), so no path built from the manifest can leave the voice folder.
+    pub fn validate(&self) -> Result<(), String> {
+        for n in std::iter::once(&self.model).chain(self.files.iter().map(|f| &f.name)) {
+            let mut c = Path::new(n).components();
+            let ok = matches!(
+                (c.next(), c.next()),
+                (Some(std::path::Component::Normal(_)), None)
+            ) && !n.contains(['/', '\\']);
+            if !ok {
+                return Err(format!("invalid manifest path component: {n:?}"));
+            }
+        }
+        Ok(())
     }
 
     pub fn total_bytes(&self) -> u64 {
@@ -138,6 +163,9 @@ pub fn status(manifest: &Manifest, root: &Path) -> ModelStatus {
 
 /// Remove the model folder, parts included. A missing folder is fine.
 pub fn delete(manifest: &Manifest, root: &Path) -> std::io::Result<()> {
+    manifest
+        .validate()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     match std::fs::remove_dir_all(manifest.model_dir(root)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
@@ -214,6 +242,9 @@ pub async fn download(
     on_progress: impl FnMut(Progress),
     cancel: &CancellationToken,
 ) -> Result<(), ModelError> {
+    manifest
+        .validate()
+        .map_err(|_| ModelError::Failed(ModelErrorCode::Io))?;
     let dir = manifest.model_dir(root);
     tokio::fs::create_dir_all(&dir)
         .await
@@ -222,8 +253,22 @@ pub async fn download(
         .user_agent("pancracio-voice")
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::custom(|a| {
+            if a.previous().len() >= 10 || !url_allowed(a.url()) {
+                a.stop()
+            } else {
+                a.follow()
+            }
+        }))
         .build()
         .map_err(|_| NETWORK)?;
+    if manifest
+        .files
+        .iter()
+        .any(|f| reqwest::Url::parse(&manifest.url(f)).map_or(true, |u| !url_allowed(&u)))
+    {
+        return Err(NETWORK);
+    }
     let total = manifest.total_bytes();
     let mut rep = Reporter {
         cb: on_progress,
@@ -246,6 +291,40 @@ pub async fn download(
     Ok(())
 }
 
+/// https, or plain http to loopback only (local test servers).
+fn url_allowed(u: &reqwest::Url) -> bool {
+    u.scheme() == "https"
+        || (u.scheme() == "http"
+            && matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")))
+}
+
+/// A 206 must start where we asked and carry the expected total: `bytes {have}-*/{total}`.
+fn content_range_ok(resp: &reqwest::Response, have: u64, total: u64) -> bool {
+    resp.headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.starts_with(&format!("bytes {have}-")) && v.ends_with(&format!("/{total}"))
+        })
+}
+
+async fn send(
+    client: &reqwest::Client,
+    url: &str,
+    have: u64,
+    cancel: &CancellationToken,
+) -> Result<reqwest::Response, ModelError> {
+    let mut req = client.get(url);
+    if have > 0 {
+        req = req.header("Range", format!("bytes={have}-"));
+    }
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(ModelError::Cancelled),
+        r = req.send() => r.map_err(|_| NETWORK),
+    }
+}
+
 async fn download_file<F: FnMut(Progress)>(
     client: &reqwest::Client,
     url: &str,
@@ -256,26 +335,37 @@ async fn download_file<F: FnMut(Progress)>(
     cancel: &CancellationToken,
 ) -> Result<(), ModelError> {
     let part = part_path(fin);
-    let mut have = file_len(&part).unwrap_or(0);
+    // Never follow a symlink at the part path: only a regular file counts as a part.
+    let mut have = match tokio::fs::symlink_metadata(&part).await {
+        Ok(m) if m.is_file() => m.len(),
+        Ok(_) => {
+            let _ = tokio::fs::remove_file(&part).await;
+            0
+        }
+        Err(_) => 0,
+    };
     if have > f.bytes {
         let _ = tokio::fs::remove_file(&part).await;
         have = 0;
     }
     if have < f.bytes {
-        let mut req = client.get(url);
-        if have > 0 {
-            req = req.header("Range", format!("bytes={have}-"));
+        let mut resp = send(client, url, have, cancel).await?;
+        if resp.status().as_u16() == 206 && !content_range_ok(&resp, have, f.bytes) {
+            // Not the bytes we asked for: start the file over.
+            let _ = tokio::fs::remove_file(&part).await;
+            have = 0;
+            resp = send(client, url, 0, cancel).await?;
         }
-        let mut resp = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(ModelError::Cancelled),
-            r = req.send() => r.map_err(|_| NETWORK)?,
-        };
         let mut out = match resp.status().as_u16() {
             206 if have > 0 => tokio::fs::OpenOptions::new().append(true).open(&part).await,
             200 => {
                 have = 0; // the server ignored Range: start over
-                tokio::fs::File::create(&part).await
+                let _ = tokio::fs::remove_file(&part).await;
+                tokio::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&part)
+                    .await
             }
             416 => {
                 let _ = tokio::fs::remove_file(&part).await;
@@ -308,6 +398,7 @@ async fn download_file<F: FnMut(Progress)>(
             }
         }
         out.flush().await.map_err(|e| io_err(&e))?;
+        out.sync_all().await.map_err(|e| io_err(&e))?;
         if have < f.bytes {
             return Err(NETWORK); // the stream ended early
         }
@@ -365,6 +456,41 @@ mod tests {
         assert!(t.due(t0 + Duration::from_millis(20), 10)); // 1 % advanced
         assert!(!t.due(t0 + Duration::from_millis(100), 11));
         assert!(t.due(t0 + Duration::from_millis(270), 11)); // 250 ms passed
+    }
+
+    #[test]
+    fn manifest_validation_rejects_path_escapes_and_http() {
+        let good = |model: &str, name: &str, url: &str| {
+            format!(
+                r#"{{"model":"{model}","release_tag":"t","base_url":"{url}","source":"","license":"","attribution":"","files":[{{"name":"{name}","bytes":1,"sha256":"00"}}]}}"#
+            )
+        };
+        assert!(Manifest::parse(&good("m", "f.bin", "https://x/y")).is_ok());
+        for bad in ["", ".", "..", "../x", "a/b", "/abs", "a\\\\b", "x/.."] {
+            assert!(
+                Manifest::parse(&good(bad, "f", "https://x")).is_err(),
+                "model {bad:?}"
+            );
+            assert!(
+                Manifest::parse(&good("m", bad, "https://x")).is_err(),
+                "name {bad:?}"
+            );
+        }
+        assert!(Manifest::parse(&good("m", "f", "http://x")).is_err());
+        // delete() refuses a hand-built bad manifest instead of removing the root.
+        let mut m = Manifest::parse(&good("m", "f", "https://x")).unwrap();
+        m.model = "..".into();
+        assert!(delete(&m, Path::new("/nonexistent-root")).is_err());
+    }
+
+    #[test]
+    fn only_https_or_loopback_urls_are_allowed() {
+        let ok = |u: &str| url_allowed(&reqwest::Url::parse(u).unwrap());
+        assert!(ok("https://github.com/x"));
+        assert!(ok("http://127.0.0.1:1/x"));
+        assert!(ok("http://localhost/x"));
+        assert!(!ok("http://example.com/x"));
+        assert!(!ok("ftp://127.0.0.1/x"));
     }
 
     #[test]
