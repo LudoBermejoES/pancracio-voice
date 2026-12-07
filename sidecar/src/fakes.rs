@@ -3,6 +3,7 @@
 use crate::session::{AudioChunk, AudioSink, AudioSource, Clock, Loader, Recognizer};
 use pancracio_voice_core::protocol::ErrorCode;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Condvar;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -12,6 +13,8 @@ pub enum Step {
     /// A 440 Hz tone for this many ms.
     Burst(u32),
     Silence(u32),
+    /// A capture error mid-turn.
+    Fail(ErrorCode),
 }
 
 /// 48 kHz stereo. Delivers the whole script synchronously inside `start`, so every chunk is
@@ -39,6 +42,10 @@ impl AudioSource for ScriptedSource {
             let (ms, tone) = match step {
                 Step::Burst(ms) => (*ms, true),
                 Step::Silence(ms) => (*ms, false),
+                Step::Fail(code) => {
+                    sink(Err((*code, "scripted capture error".into())));
+                    continue;
+                }
             };
             let mut left = ms;
             while left > 0 {
@@ -51,11 +58,11 @@ impl AudioSource for ScriptedSource {
                     phase += 2.0 * std::f32::consts::PI * 440.0 / RATE as f32;
                     samples.extend([s, s]);
                 }
-                sink(AudioChunk {
+                sink(Ok(AudioChunk {
                     samples,
                     rate: RATE,
                     channels: 2,
-                });
+                }));
             }
         }
         Ok(())
@@ -75,18 +82,41 @@ impl AudioSource for FailingSource {
     fn stop(&mut self) {}
 }
 
-/// Returns `text` after `delay` and records `(samples, rate)` of every call.
+/// Blocks whoever waits on it until `open` is called (a test-controlled "slow").
+#[derive(Default)]
+pub struct Gate(Mutex<bool>, Condvar);
+
+impl Gate {
+    pub fn open(&self) {
+        *self.0.lock().unwrap() = true;
+        self.1.notify_all();
+    }
+
+    /// Waits for `open`, giving up after 10 s so a broken test fails instead of hanging.
+    pub fn wait(&self) {
+        let g = self.0.lock().unwrap();
+        let _ = self
+            .1
+            .wait_timeout_while(g, Duration::from_secs(10), |open| !*open)
+            .unwrap();
+    }
+}
+
+/// Returns `text`, after `gate` opens if there is one, and records `(samples, rate)` of every
+/// call. `panics` calls panic (one each) before it answers.
 pub struct FakeRecognizer {
-    pub delay: Duration,
+    pub gate: Option<Arc<Gate>>,
     pub text: String,
+    pub panics: AtomicU64,
     pub calls: Mutex<Vec<(usize, u32)>>,
 }
 
 impl FakeRecognizer {
-    pub fn new(delay: Duration, text: &str) -> Arc<Self> {
+    pub fn new(text: &str, gate: Option<Arc<Gate>>) -> Arc<Self> {
         Arc::new(Self {
-            delay,
+            gate,
             text: text.into(),
+            panics: AtomicU64::new(0),
             calls: Mutex::default(),
         })
     }
@@ -95,15 +125,24 @@ impl FakeRecognizer {
 impl Recognizer for FakeRecognizer {
     fn decode(&self, samples: &[f32], rate: u32) -> Result<String, String> {
         self.calls.lock().unwrap().push((samples.len(), rate));
-        std::thread::sleep(self.delay);
+        if let Some(g) = &self.gate {
+            g.wait();
+        }
+        // Decodes never overlap, so load-then-subtract is race free.
+        if self.panics.load(Ordering::SeqCst) > 0 {
+            self.panics.fetch_sub(1, Ordering::SeqCst);
+            panic!("scripted decoder panic");
+        }
         Ok(self.text.clone())
     }
 }
 
-/// A loader that takes `delay` and then hands out `rec`.
-pub fn fake_loader(delay: Duration, rec: Arc<FakeRecognizer>) -> Loader {
+/// A loader that hands out `rec` once `gate` opens (at once without a gate).
+pub fn fake_loader(gate: Option<Arc<Gate>>, rec: Arc<FakeRecognizer>) -> Loader {
     Box::new(move || {
-        std::thread::sleep(delay);
+        if let Some(g) = gate {
+            g.wait();
+        }
         Ok(rec)
     })
 }

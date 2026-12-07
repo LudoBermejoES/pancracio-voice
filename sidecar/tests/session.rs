@@ -1,10 +1,12 @@
-use pancracio_voice::fakes::{fake_loader, FakeClock, FakeRecognizer, ScriptedSource, Step, RATE};
-use pancracio_voice::{serve, Deps, Msg, Session};
+use pancracio_voice::fakes::{
+    fake_loader, FakeClock, FakeRecognizer, Gate, ScriptedSource, Step, RATE,
+};
+use pancracio_voice::{serve, AudioSink, AudioSource, Deps, Loader, Msg, Session};
 use pancracio_voice_core::protocol::{parse_line, ErrorCode, Event, Request};
 use std::io::{Cursor, Write};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const SECS: usize = RATE as usize;
 
@@ -16,24 +18,27 @@ struct H {
     rec: Arc<FakeRecognizer>,
 }
 
-/// A session with a scripted source and a cold model.
-fn harness(steps: Vec<Step>, chunk_ms: u32, load: u64, decode: u64) -> H {
-    let rec = FakeRecognizer::new(Duration::from_millis(decode), " hola mundo ");
+/// Runs a session on its own thread (the source is not `Send`, so it is built there).
+fn spawn(
+    make_source: impl FnOnce() -> Box<dyn AudioSource> + Send + 'static,
+    loader: Loader,
+    rec: Arc<FakeRecognizer>,
+) -> H {
     let clock = Arc::new(FakeClock::default());
     let logs: Arc<Mutex<Vec<String>>> = Arc::default();
-    let log = logs.clone();
-    let mut source = ScriptedSource::new(steps);
-    source.chunk_ms = chunk_ms;
+    let (log, c) = (logs.clone(), clock.clone());
     let (tx, rx) = channel();
     let (out, events) = channel();
-    let deps = Deps {
-        source: Box::new(source),
-        loader: fake_loader(Duration::from_millis(load), rec.clone()),
-        clock: clock.clone(),
-        log: Arc::new(move |l| log.lock().unwrap().push(l.to_string())),
-    };
-    let session = Session::new(deps, tx.clone(), out);
-    std::thread::spawn(move || session.run(&rx));
+    let session_tx = tx.clone();
+    std::thread::spawn(move || {
+        let deps = Deps {
+            source: make_source(),
+            loader,
+            clock: c,
+            log: Arc::new(move |l| log.lock().unwrap().push(l.to_string())),
+        };
+        Session::new(deps, session_tx, out).run(&rx);
+    });
     H {
         tx,
         events,
@@ -41,6 +46,68 @@ fn harness(steps: Vec<Step>, chunk_ms: u32, load: u64, decode: u64) -> H {
         clock,
         rec,
     }
+}
+
+fn scripted(steps: Vec<Step>, chunk_ms: u32) -> impl FnOnce() -> Box<dyn AudioSource> + Send {
+    move || {
+        let mut s = ScriptedSource::new(steps);
+        s.chunk_ms = chunk_ms;
+        Box::new(s)
+    }
+}
+
+fn rec() -> Arc<FakeRecognizer> {
+    FakeRecognizer::new(" hola mundo ", None)
+}
+
+/// A cold model: it loads when `gate` opens (at once without one).
+fn cold(steps: Vec<Step>, chunk_ms: u32, gate: Option<Arc<Gate>>, rec: Arc<FakeRecognizer>) -> H {
+    spawn(
+        scripted(steps, chunk_ms),
+        fake_loader(gate, rec.clone()),
+        rec,
+    )
+}
+
+/// First `start` plays 200 ms (warm-up), later ones play the real script.
+struct SwitchSource {
+    first: bool,
+    real: ScriptedSource,
+    warm: ScriptedSource,
+}
+
+impl AudioSource for SwitchSource {
+    fn start(&mut self, sink: AudioSink) -> Result<(), (ErrorCode, String)> {
+        if std::mem::take(&mut self.first) {
+            self.warm.start(sink)
+        } else {
+            self.real.start(sink)
+        }
+    }
+    fn stop(&mut self) {}
+}
+
+/// The model is loaded (a 200 ms warm-up turn ran) and the recogniser call log is empty.
+fn warm_then(steps: Vec<Step>, chunk_ms: u32, rec: Arc<FakeRecognizer>) -> H {
+    let h = spawn(
+        move || {
+            let mut real = ScriptedSource::new(steps);
+            real.chunk_ms = chunk_ms;
+            Box::new(SwitchSource {
+                first: true,
+                real,
+                warm: ScriptedSource::new(vec![Step::Burst(200)]),
+            })
+        },
+        fake_loader(None, rec.clone()),
+        rec,
+    );
+    h.listen(100);
+    h.stop(100);
+    h.until(is_final);
+    h.wait_for(|| h.logged("model ready"));
+    h.rec.calls.lock().unwrap().clear();
+    h
 }
 
 impl H {
@@ -77,6 +144,16 @@ impl H {
             panic!("unexpected event {e:?}");
         }
     }
+    fn logged(&self, needle: &str) -> bool {
+        self.logs.lock().unwrap().iter().any(|l| l.contains(needle))
+    }
+    fn wait_for(&self, cond: impl Fn() -> bool) {
+        let t0 = Instant::now();
+        while !cond() {
+            assert!(t0.elapsed() < Duration::from_secs(5), "timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
     fn calls(&self) -> Vec<usize> {
         self.rec.calls.lock().unwrap().iter().map(|c| c.0).collect()
     }
@@ -85,86 +162,32 @@ impl H {
 fn is_final(e: &Event) -> bool {
     matches!(e, Event::Final { .. })
 }
-
-/// Like `harness` but the model is already loaded (a 200 ms warm-up turn ran) and the recogniser
-/// call log is empty.
-fn warm_then(steps: Vec<Step>, chunk_ms: u32, decode: u64) -> H {
-    let rec = FakeRecognizer::new(Duration::from_millis(decode), " hola mundo ");
-    let clock = Arc::new(FakeClock::default());
-    let logs: Arc<Mutex<Vec<String>>> = Arc::default();
-    let log = logs.clone();
-    let source = SwitchSource::new(steps, chunk_ms);
-    let (tx, rx) = channel();
-    let (out, events) = channel();
-    let deps = Deps {
-        source: Box::new(source),
-        loader: fake_loader(Duration::ZERO, rec.clone()),
-        clock: clock.clone(),
-        log: Arc::new(move |l| log.lock().unwrap().push(l.to_string())),
-    };
-    let session = Session::new(deps, tx.clone(), out);
-    std::thread::spawn(move || session.run(&rx));
-    let h = H {
-        tx,
-        events,
-        logs,
-        clock,
-        rec,
-    };
-    h.listen(100);
-    h.stop(100);
-    h.until(is_final);
-    h.rec.calls.lock().unwrap().clear();
-    h
+fn is_level(e: &Event) -> bool {
+    matches!(e, Event::Level { .. })
 }
-
-/// First `start` plays 200 ms (warm-up), later ones play the real script.
-struct SwitchSource {
-    first: bool,
-    real: ScriptedSource,
-    warm: ScriptedSource,
+fn is_partial(e: &Event) -> bool {
+    matches!(e, Event::Partial { .. })
 }
-
-impl SwitchSource {
-    fn new(steps: Vec<Step>, chunk_ms: u32) -> Self {
-        let mut real = ScriptedSource::new(steps);
-        real.chunk_ms = chunk_ms;
-        Self {
-            first: true,
-            real,
-            warm: ScriptedSource::new(vec![Step::Burst(200)]),
-        }
-    }
-}
-
-impl pancracio_voice::AudioSource for SwitchSource {
-    fn start(&mut self, sink: pancracio_voice::AudioSink) -> Result<(), (ErrorCode, String)> {
-        if std::mem::take(&mut self.first) {
-            self.warm.start(sink)
-        } else {
-            self.real.start(sink)
-        }
-    }
-    fn stop(&mut self) {}
+fn is_error(e: &Event) -> bool {
+    matches!(e, Event::Error { .. })
 }
 
 #[test]
 fn listen_level_partial_final_in_order_with_turn() {
-    let h = warm_then(vec![Step::Burst(1500)], 20, 0);
+    let h = warm_then(vec![Step::Burst(1500)], 20, rec());
     h.listen(7);
     // Stop only after the partial: the audio is all queued, but a stop sent before the partial's
     // decode returns would (correctly) drop it.
-    let mut evs = h.until(|e| matches!(e, Event::Partial { .. }));
+    let mut evs = h.until(is_partial);
     h.stop(7);
     evs.extend(h.until(is_final));
     assert!(
         matches!(evs[0], Event::Level { turn: 7, v } if v > 0.0),
         "{evs:?}"
     );
-    let kind = |f: fn(&Event) -> bool| evs.iter().position(f);
-    let level = kind(|e| matches!(e, Event::Level { .. })).unwrap();
-    let partial = kind(|e| matches!(e, Event::Partial { .. })).expect("a partial");
-    let fin = kind(is_final).unwrap();
+    let level = evs.iter().position(is_level).unwrap();
+    let partial = evs.iter().position(is_partial).expect("a partial");
+    let fin = evs.iter().position(is_final).unwrap();
     assert!(level < partial && partial < fin);
     assert!(evs.iter().all(|e| match e {
         Event::Level { turn, .. } | Event::Partial { turn, .. } | Event::Final { turn, .. } =>
@@ -180,29 +203,46 @@ fn listen_level_partial_final_in_order_with_turn() {
 
 #[test]
 fn cancel_emits_nothing_afterwards() {
-    let h = warm_then(vec![Step::Burst(1500)], 20, 300);
+    let gate = Arc::new(Gate::default());
+    let h = cold(
+        vec![Step::Burst(1500)],
+        20,
+        None,
+        FakeRecognizer::new(" hola mundo ", Some(gate.clone())),
+    );
     h.listen(2);
-    h.until(|e| matches!(e, Event::Level { .. }));
+    // A partial decode is now running (and blocked on the gate).
+    h.wait_for(|| !h.calls().is_empty());
     h.send(Request::Cancel { turn: 2 });
-    h.stop(2);
-    std::thread::sleep(Duration::from_millis(700)); // longer than the in-flight partial
-    while let Ok(e) = h.events.try_recv() {
+    gate.open(); // the cancelled turn's decode returns late
+    h.listen(9);
+    let mut evs = h.until(is_level);
+    h.stop(9);
+    evs.extend(h.until(is_final));
+    assert!(matches!(evs.last().unwrap(), Event::Final { turn: 9, .. }));
+    // The late decode is processed before turn 9's own decodes, so it has been dropped by now.
+    for e in evs.iter().filter(|e| !is_level(e)) {
         assert!(
-            matches!(e, Event::Level { turn: 2, .. }),
-            "after cancel: {e:?}"
+            matches!(
+                e,
+                Event::Partial { turn: 9, .. } | Event::Final { turn: 9, .. }
+            ),
+            "{e:?}"
         );
     }
-    h.nothing_for(200);
 }
 
 #[test]
 fn stop_during_slow_model_load_keeps_all_audio() {
-    let h = harness(vec![Step::Burst(1000)], 20, 400, 0);
+    let gate = Arc::new(Gate::default());
+    let h = cold(vec![Step::Burst(1000)], 20, Some(gate.clone()), rec());
     h.listen(3);
-    h.until(|e| matches!(e, Event::Level { .. }));
+    h.until(is_level);
     h.stop(3);
+    h.wait_for(|| h.logged("finishing turn=3")); // the stop is in, the model is still loading
+    gate.open();
     let evs = h.until(is_final);
-    assert!(evs.iter().all(|e| !matches!(e, Event::Partial { .. })));
+    assert!(evs.iter().all(|e| !is_partial(e)));
     let Some(Event::Final { text, ms, .. }) = evs.last() else {
         panic!()
     };
@@ -216,11 +256,12 @@ fn stop_during_slow_model_load_keeps_all_audio() {
 }
 
 #[test]
-fn second_listen_is_busy() {
-    let h = harness(vec![Step::Burst(300)], 20, 0, 0);
+fn second_listen_is_busy_but_the_same_id_is_a_no_op() {
+    let h = cold(vec![Step::Burst(300)], 20, None, rec());
     h.listen(1);
+    h.listen(1); // a retry of the running turn: ignored
     h.listen(2);
-    let evs = h.until(|e| matches!(e, Event::Error { .. }));
+    let evs = h.until(is_error);
     assert!(matches!(
         evs.last().unwrap(),
         Event::Error {
@@ -236,23 +277,22 @@ fn second_listen_is_busy() {
 
 #[test]
 fn the_30_s_cap_finishes_the_turn() {
-    let h = warm_then(vec![Step::Burst(1000)], 20, 0);
+    let h = warm_then(vec![Step::Burst(1000)], 20, rec());
     h.listen(4);
-    h.until(|e| matches!(e, Event::Level { .. }));
+    h.until(is_partial);
     h.clock.advance(Duration::from_secs(29));
-    h.until(|e| matches!(e, Event::Partial { .. }));
     h.nothing_for(300); // 29 s: still listening
     h.clock.advance(Duration::from_secs(1));
     let evs = h.until(is_final);
     assert!(matches!(evs.last().unwrap(), Event::Final { turn: 4, .. }));
-    assert!(h.logs.lock().unwrap().iter().any(|l| l.contains("cap")));
+    assert!(h.logged("cap"));
 }
 
 #[test]
 fn a_buffer_under_100_ms_gives_an_empty_final_without_decoding() {
-    let h = warm_then(vec![Step::Burst(50)], 50, 0);
+    let h = warm_then(vec![Step::Burst(50)], 50, rec());
     h.listen(5);
-    h.until(|e| matches!(e, Event::Level { .. }));
+    h.until(is_level);
     h.stop(5);
     let evs = h.until(is_final);
     let Some(Event::Final { turn: 5, text, ms }) = evs.last() else {
@@ -265,12 +305,84 @@ fn a_buffer_under_100_ms_gives_an_empty_final_without_decoding() {
 
 #[test]
 fn partials_only_see_the_last_4_s() {
-    let h = warm_then(vec![Step::Burst(6000)], 6000, 0); // one 6 s chunk
+    let h = warm_then(vec![Step::Burst(6000)], 6000, rec()); // one 6 s chunk
     h.listen(6);
-    h.until(|e| matches!(e, Event::Partial { .. }));
+    h.until(is_partial);
     h.stop(6);
     h.until(is_final);
     assert_eq!(h.calls(), vec![4 * SECS, 6 * SECS]);
+}
+
+#[test]
+fn a_panicking_loader_becomes_model_load_and_never_wedges() {
+    let h = spawn(
+        scripted(vec![Step::Burst(150)], 20),
+        Box::new(|| panic!("scripted loader panic")),
+        rec(),
+    );
+    for turn in [1, 2] {
+        h.listen(turn);
+        let evs = h.until(is_error);
+        assert!(
+            matches!(evs.last().unwrap(), Event::Error { code: ErrorCode::ModelLoad, turn: t, .. } if *t == turn),
+            "{evs:?}"
+        );
+    }
+}
+
+#[test]
+fn a_panicking_decode_becomes_audio_and_the_session_recovers() {
+    let rec = rec();
+    rec.panics.store(1, std::sync::atomic::Ordering::SeqCst);
+    let h = cold(vec![Step::Burst(150)], 20, None, rec); // under 700 ms: no partial
+    h.listen(1);
+    h.until(is_level);
+    h.stop(1);
+    let evs = h.until(is_error);
+    assert!(matches!(
+        evs.last().unwrap(),
+        Event::Error {
+            turn: 1,
+            code: ErrorCode::Audio,
+            ..
+        }
+    ));
+    h.listen(2); // not busy: the turn was released
+    h.until(is_level);
+    h.stop(2);
+    let evs = h.until(|e| is_final(e) || is_error(e));
+    assert!(matches!(evs.last().unwrap(), Event::Final { turn: 2, .. }));
+}
+
+#[test]
+fn a_capture_error_mid_turn_ends_the_turn_at_once() {
+    let h = cold(
+        vec![Step::Burst(100), Step::Fail(ErrorCode::NoDevice)],
+        20,
+        None,
+        rec(),
+    );
+    h.listen(1);
+    let evs = h.until(is_error);
+    assert!(is_level(&evs[0]));
+    assert!(matches!(
+        evs.last().unwrap(),
+        Event::Error {
+            turn: 1,
+            code: ErrorCode::NoDevice,
+            ..
+        }
+    ));
+    h.listen(2); // the turn is over: a new listen is not busy
+    let evs = h.until(is_error);
+    assert!(matches!(
+        evs.last().unwrap(),
+        Event::Error {
+            turn: 2,
+            code: ErrorCode::NoDevice,
+            ..
+        }
+    ));
 }
 
 #[derive(Clone)]
@@ -286,32 +398,28 @@ impl Write for Shared {
     }
 }
 
-fn serve_deps(rec: Arc<FakeRecognizer>, logs: Arc<Mutex<Vec<String>>>) -> Deps {
-    Deps {
-        source: Box::new(ScriptedSource::new(vec![Step::Burst(1000)])),
-        loader: fake_loader(Duration::ZERO, rec),
-        clock: Arc::new(FakeClock::default()),
-        log: Arc::new(move |l| logs.lock().unwrap().push(l.to_string())),
-    }
-}
-
 #[test]
 fn eof_exits_ok_and_bad_lines_give_bad_request() {
     let mut input = b"SECRETJUNK\n".to_vec();
     input.extend(vec![b'x'; 70_000]); // over the line cap
-    input.extend(b"\n{\"type\":\"cancel\",\"turn\":1}\n"); // valid, still read after the long line
+    input.extend(b"\n{\"type\":\"cancel\",\"turn\":1}\r\n"); // valid, CRLF, still read after the long line
     let out = Shared(Arc::default());
     let logs: Arc<Mutex<Vec<String>>> = Arc::default();
-    let rec = FakeRecognizer::new(Duration::ZERO, "x");
-    serve(
-        Cursor::new(input),
-        out.clone(),
-        serve_deps(rec, logs.clone()),
-    )
-    .unwrap();
+    let log = logs.clone();
+    let deps = Deps {
+        source: Box::new(ScriptedSource::new(vec![Step::Burst(1000)])),
+        loader: fake_loader(None, rec()),
+        clock: Arc::new(FakeClock::default()),
+        log: Arc::new(move |l| log.lock().unwrap().push(l.to_string())),
+    };
+    serve(Cursor::new(input), out.clone(), deps).unwrap();
     let text = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
     let evs: Vec<Event> = text.lines().map(|l| parse_line(l).unwrap()).collect();
-    assert_eq!(evs.len(), 2);
+    assert_eq!(
+        evs.len(),
+        2,
+        "the CRLF cancel parsed; only the two bad lines errored"
+    );
     assert!(evs.iter().all(|e| matches!(
         e,
         Event::Error {
@@ -324,9 +432,9 @@ fn eof_exits_ok_and_bad_lines_give_bad_request() {
 
 #[test]
 fn stderr_never_carries_transcript_text() {
-    let h = warm_then(vec![Step::Burst(1500)], 20, 0);
+    let h = warm_then(vec![Step::Burst(1500)], 20, rec());
     h.listen(8);
-    h.until(|e| matches!(e, Event::Partial { .. }));
+    h.until(is_partial);
     h.stop(8);
     h.until(is_final);
     let log = h.logs.lock().unwrap().join("\n");

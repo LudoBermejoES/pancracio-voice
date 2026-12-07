@@ -8,6 +8,7 @@ use pancracio_voice_core::protocol::{
     downmix_to_mono, level, ErrorCode, Event, Request, Timings, LEVEL_WINDOW, MAX_LEVELS_PER_SEC,
     MAX_TURN, MIN_DECODE, PARTIAL_INTERVAL, PARTIAL_WINDOW,
 };
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,10 +25,16 @@ pub struct AudioChunk {
 }
 
 /// Where a source delivers chunks. Cheap to call from any thread.
-pub type AudioSink = Box<dyn Fn(AudioChunk) + Send + Sync>;
+/// A capture error mid-turn (device unplugged, stream failed) goes through the sink too, so it
+/// ends the turn right away instead of at the cap.
+pub type AudioResult = Result<AudioChunk, (ErrorCode, String)>;
+pub type AudioSink = Box<dyn Fn(AudioResult) + Send + Sync>;
 
 /// The microphone. `start` returns once capture runs (or failed); chunks then arrive on `sink`.
-pub trait AudioSource: Send {
+///
+/// Not `Send`: a cpal `Stream` is not, and the session runs on the thread that built it.
+/// `start` may block, for example on the macOS microphone permission prompt.
+pub trait AudioSource {
     /// Errors are `(code, English message)`: `mic_denied`, `no_device` or `audio`.
     fn start(&mut self, sink: AudioSink) -> Result<(), (ErrorCode, String)>;
     /// Stop delivering. Chunks already sent may still be queued; the session ignores them.
@@ -86,7 +93,7 @@ pub enum Msg {
     },
     Audio {
         epoch: u64,
-        chunk: AudioChunk,
+        chunk: AudioResult,
     },
     Loaded(Result<Arc<dyn Recognizer>, String>),
     Decoded {
@@ -225,7 +232,7 @@ impl Session {
                     message: "bad request".into(),
                 });
             }
-            Msg::Audio { epoch, chunk } => self.audio(epoch, &chunk),
+            Msg::Audio { epoch, chunk } => self.audio(epoch, chunk),
             Msg::Loaded(r) => self.loaded(r),
             Msg::Decoded { job, result, took } => self.decoded(job, result, took),
             Msg::Eof => {}
@@ -239,16 +246,31 @@ impl Session {
     }
 
     fn listen(&mut self, id: u64) {
-        if self.turn.is_some() {
-            // Reported on the new turn id: that is the turn the app is waiting on.
-            self.error(id, ErrorCode::Busy, "a turn is already running");
+        if let Some(t) = &self.turn {
+            // The same id again is a retry of the running turn; only another id is busy.
+            if t.id != id {
+                // Reported on the new id: that is the turn the app is waiting on.
+                self.error(id, ErrorCode::Busy, "a turn is already running");
+            }
             return;
         }
         if matches!(self.model, Model::Failed) {
             self.error(id, ErrorCode::ModelLoad, "the model failed to load");
             return;
         }
-        // The microphone opens before the model loads, so the user can speak at once.
+        // The model starts loading before the microphone opens, so a long permission prompt in
+        // `start` overlaps the load. Audio is buffered from the moment `start` returns.
+        if matches!(self.model, Model::Idle(_)) {
+            let Model::Idle(loader) = std::mem::replace(&mut self.model, Model::Loading) else {
+                unreachable!()
+            };
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                let r = catch_unwind(AssertUnwindSafe(loader))
+                    .unwrap_or_else(|_| Err("loader panicked".into()));
+                let _ = tx.send(Msg::Loaded(r));
+            });
+        }
         self.epoch += 1;
         let epoch = self.epoch;
         let tx = self.tx.clone();
@@ -258,15 +280,6 @@ impl Session {
         if let Err((code, message)) = self.source.start(sink) {
             self.error(id, code, &message);
             return;
-        }
-        if matches!(self.model, Model::Idle(_)) {
-            let Model::Idle(loader) = std::mem::replace(&mut self.model, Model::Loading) else {
-                unreachable!()
-            };
-            let tx = self.tx.clone();
-            std::thread::spawn(move || {
-                let _ = tx.send(Msg::Loaded(loader()));
-            });
         }
         (self.log)(&format!("listen turn={id}"));
         self.turn = Some(Turn {
@@ -282,11 +295,22 @@ impl Session {
         });
     }
 
-    fn audio(&mut self, epoch: u64, chunk: &AudioChunk) {
+    fn audio(&mut self, epoch: u64, chunk: AudioResult) {
         let Some(t) = self.turn.as_mut() else { return };
-        if t.epoch != epoch || t.phase != Phase::Listening || chunk.rate == 0 {
+        if t.epoch != epoch || t.phase != Phase::Listening {
             return;
         }
+        let chunk = match chunk {
+            Ok(c) if c.rate > 0 => c,
+            Ok(_) => return,
+            Err((code, message)) => {
+                let id = t.id;
+                self.source.stop();
+                self.turn = None;
+                self.error(id, code, &message);
+                return;
+            }
+        };
         t.rate = chunk.rate;
         t.mono
             .extend(downmix_to_mono(&chunk.samples, usize::from(chunk.channels)));
@@ -338,7 +362,8 @@ impl Session {
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let t0 = Instant::now();
-            let result = rec.decode(&samples, rate);
+            let result = catch_unwind(AssertUnwindSafe(|| rec.decode(&samples, rate)))
+                .unwrap_or_else(|_| Err("decoder panicked".into()));
             let _ = tx.send(Msg::Decoded {
                 job: id,
                 result,
@@ -424,6 +449,9 @@ impl Session {
     /// `stop` or the cap: stop capturing, then give the final once the model is free.
     fn finish(&mut self) {
         self.source.stop();
+        if let Some(t) = &self.turn {
+            (self.log)(&format!("finishing turn={}", t.id));
+        }
         let Some(t) = self.turn.as_mut() else { return };
         t.phase = Phase::Finishing { started: false };
         if t.rate == 0 || t.mono.len() < samples_for(MIN_DECODE, t.rate).max(1) {
