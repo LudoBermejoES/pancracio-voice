@@ -1,3 +1,4 @@
 model/
 target/
 *.part
+Cargo.lock

@@ -1,0 +1,25 @@
+[package]
+name = "pancracio-voice-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Protocol, level maths and model download manager of Pancracio voice input"
+publish = false
+
+# No [workspace] here on purpose: Pancracio's workspace lists this crate as a member.
+# Dependency versions follow Pancracio's src-tauri/Cargo.lock.
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+tokio = { version = "1", features = ["fs", "io-util", "rt", "time"] }
+tokio-util = "0.7"
+
+[dev-dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time"] }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+
+[lints.rust]
+unsafe_code = "forbid"

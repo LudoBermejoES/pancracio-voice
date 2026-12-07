@@ -9,6 +9,16 @@ This repo holds the Rust crate (protocol, model manifest, download and verificat
 its four files are published as assets of a GitHub Release and downloaded by the app on demand
 (an optional download of about 670 MB), then checked against the manifest's sizes and SHA-256.
 
+## Crates
+
+- `voice/` (`pancracio-voice-core`): library with no audio or engine dependencies. `protocol` has the
+  line-delimited JSON messages, error codes, level maths and turn limits; `model` has the embedded
+  manifest, resumable download (Range, SHA-256 before rename), status and delete. Test with
+  `cd voice && cargo test && cargo clippy --all-targets -- -D warnings` (no network needed).
+- `sidecar/` (the `pancracio-voice` binary): added later.
+
+There is deliberately no root `[workspace]`: Pancracio's workspace lists these crates by path.
+
 ## The model
 
 | | |
